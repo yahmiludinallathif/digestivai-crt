@@ -1551,7 +1551,6 @@
             </div>
             <div class="flex flex-wrap gap-2">
               <button type="button" onclick="renderAdminSubmissionsList()" class="px-4 py-2.5 rounded-xl bg-indigo-100 hover:bg-indigo-200 text-indigo-900 text-xs font-extrabold">🔄 Segarkan Kotak Masuk</button>
-              <button type="button" onclick="backupToGoogleDrive('laporan_siswa')" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow">☁️ Unduh Cadangan JSON</button>
             </div>
           </div>
 
@@ -2023,10 +2022,10 @@
             </div>
             <div class="flex flex-wrap gap-2 pt-1">
               <button type="button" onclick="saveAdminProfileSettings()" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold">💾 Simpan Akun Admin</button>
-              <button type="button" onclick="backupToGoogleDrive('full')" class="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold">📦 Ekspor Cadangan (.JSON)</button>
+              <button type="button" onclick="backupToGoogleDrive('full')" class="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold">📦 Cadangkan Data (.JSON)</button>
               <label class="cursor-pointer px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold">
-                ♻️ Pulihkan Cadangan (.JSON)
-                <input type="file" accept=".json" onchange="handleRestoreFullBackupJson(event)" class="hidden" />
+                ♻️ Pulihkan Data (.JSON)
+                <input type="file" accept=".json,application/json" onchange="handleRestoreFullBackupJson(event)" class="hidden" />
               </label>
             </div>
           </div>
@@ -5091,20 +5090,63 @@
       reader.onload = () => {
         try {
           const parsed = JSON.parse(String(reader.result || '{}'));
-          const restored = parsed.appState || parsed;
-          if (restored && typeof restored === 'object') {
-            appState = { ...appState, ...restored };
-            saveStateToLocal();
-            applyStoredBrandAssets();
-            applyThemePalette(false);
-            populateLoginStudentDropdown();
-            renderAdminStudentsTable();
-            renderAdminOrganUrlTable();
-            renderUploadedLkpdDocs();
-            renderUploadedReadingDocs();
-            showToast('Cadangan .JSON berhasil dipulihkan!', 'success');
+          const restored = (parsed && typeof parsed === 'object') ? (parsed.appState || parsed.data || parsed.state || parsed) : null;
+          if (!restored || typeof restored !== 'object') {
+            showToast('Isi file JSON kosong atau tidak dikenali.', 'error');
+            return;
           }
-        } catch (e) { showToast('Format file cadangan .JSON tidak valid.', 'error'); }
+
+          // Pemetaan fleksibel untuk format cadangan versi lama maupun versi terbaru
+          const adminName = restored.adminName || restored.admin?.name || restored.settings?.adminName;
+          const adminPass = restored.adminPass || restored.adminPassword || restored.admin?.pass || restored.settings?.adminPass;
+          const gasUrl = restored.gasWebAppUrl || restored.settings?.gasWebAppUrl;
+          const rawStudents = Array.isArray(restored.students) ? restored.students : (restored.students && typeof restored.students === 'object' ? Object.values(restored.students) : null);
+          const rawSubmissions = Array.isArray(restored.submissions) ? restored.submissions : (restored.submissions && typeof restored.submissions === 'object' ? Object.values(restored.submissions) : null);
+          const rawOrgans = Array.isArray(restored.organ3d) ? restored.organ3d : (Array.isArray(restored.organs) ? restored.organs : null);
+
+          appState = {
+            ...appState,
+            ...restored,
+            adminName: adminName || appState.adminName,
+            adminPass: adminPass || appState.adminPass,
+            gasWebAppUrl: gasUrl || appState.gasWebAppUrl
+          };
+
+          if (rawStudents && rawStudents.length) {
+            appState.students = rawStudents.map((s, idx) => ({
+              id: s.id || `stu-${idx + 1}`,
+              name: s.name || s.nama || `Siswa ${idx + 1}`,
+              pass: s.pass || s.password || `siswa${idx + 1}`,
+              group: s.group || s.kelompok || 'Kelompok 1',
+              locked: !!s.locked,
+              scores: s.scores || { pretest: null, kuis: null, posttest: null, game: 0 }
+            }));
+          }
+          if (rawSubmissions) appState.submissions = rawSubmissions;
+          if (rawOrgans && rawOrgans.length) {
+            appState.organ3d = mergeOrgan3dListsPreservingUrls(appState.organ3d, rawOrgans);
+          }
+
+          saveStateToLocal();
+          applyStoredBrandAssets();
+          applyThemePalette(false);
+          populateLoginStudentDropdown();
+          renderAdminStudentsTable();
+          renderAdminSubmissionsList();
+          renderAdminOrganUrlTable();
+          renderUploadedLkpdDocs();
+          renderUploadedReadingDocs();
+
+          const admNameInp = document.getElementById('loginAdminName');
+          if (admNameInp && appState.adminName) admNameInp.value = appState.adminName;
+          const gasInp = document.getElementById('gasWebAppUrlInput');
+          if (gasInp && appState.gasWebAppUrl) gasInp.value = appState.gasWebAppUrl;
+
+          pushMediaAndStateToCloud(true).catch(() => {});
+          showToast(`Cadangan "${file.name}" (${appState.students.length} siswa, ${appState.submissions.length} kiriman) berhasil dipulihkan & diunggah ke Cloud!`, 'success');
+        } catch (e) {
+          showToast('Gagal membaca file JSON. Pastikan file berformat JSON yang benar.', 'error');
+        }
       };
       reader.readAsText(file);
       ev.target.value = '';
@@ -5188,12 +5230,149 @@
     }
 
     async function forcePullCloudMedia(notify = false) {
+      let foundCount = 0;
       if (firebaseDbInstance) {
         try {
           if (firebaseAuthReadyPromise) await firebaseAuthReadyPromise;
+
+          // 1. Tarik pengaturan lama dari app_settings/global (Admin, Sandi, URL Apps Script, Tema, Musik)
+          try {
+            const globalSnap = await firebaseDbInstance.collection('app_settings').doc('global').get();
+            if (globalSnap.exists) {
+              const g = globalSnap.data() || {};
+              foundCount++;
+              if (g.adminName) appState.adminName = g.adminName;
+              if (g.adminPassword || g.adminPass) appState.adminPass = g.adminPassword || g.adminPass;
+              if (g.gasWebAppUrl) {
+                appState.gasWebAppUrl = g.gasWebAppUrl;
+                const gasInp = document.getElementById('gasWebAppUrlInput');
+                if (gasInp) gasInp.value = g.gasWebAppUrl;
+              }
+              if (g.brandAssets) {
+                appState.brandAssets = { ...appState.brandAssets, ...g.brandAssets };
+                applyStoredBrandAssets();
+              }
+              if (g.customMusicDataUrl) {
+                appState.customMusicDataUrl = g.customMusicDataUrl;
+                appState.customMusicName = g.customMusicName || 'Musik Cloud Lama';
+              }
+            }
+          } catch (e) {}
+
+          // 2. Tarik daftar siswa lama dari koleksi 'students'
+          try {
+            const stuSnap = await firebaseDbInstance.collection('students').get();
+            if (!stuSnap.empty) {
+              const recoveredStudents = [];
+              stuSnap.forEach(doc => {
+                const d = doc.data() || {};
+                recoveredStudents.push({
+                  id: d.id || doc.id,
+                  name: d.name || d.nama || doc.id,
+                  pass: d.pass || d.password || 'siswa123',
+                  group: d.group || d.kelompok || 'Kelompok 1',
+                  locked: !!d.locked,
+                  scores: d.scores || { pretest: null, kuis: null, posttest: null, game: 0 }
+                });
+              });
+              if (recoveredStudents.length) {
+                foundCount += recoveredStudents.length;
+                appState.students = recoveredStudents;
+                populateLoginStudentDropdown();
+              }
+            }
+          } catch (e) {}
+
+          // 3. Tarik kiriman tugas lama dari koleksi 'submissions' atau 'laporan_siswa'
+          for (const colName of ['submissions', 'laporan_siswa', 'lkpd_submissions']) {
+            try {
+              const subSnap = await firebaseDbInstance.collection(colName).get();
+              if (!subSnap.empty) {
+                const recoveredSubs = [];
+                subSnap.forEach(doc => {
+                  const d = doc.data() || {};
+                  recoveredSubs.push({ id: d.id || doc.id, ...d });
+                });
+                if (recoveredSubs.length) {
+                  foundCount += recoveredSubs.length;
+                  appState.submissions = recoveredSubs;
+                }
+              }
+            } catch (e) {}
+          }
+
+          // 4. Tarik seluruh data lama di koleksi 'artifacts' (struktur multi-tenant/canvas lama)
+          try {
+            const artSnap = await firebaseDbInstance.collection('artifacts').get();
+            if (!artSnap.empty) {
+              for (const artDoc of artSnap.docs) {
+                const artId = artDoc.id;
+                const d = artDoc.data() || {};
+                foundCount++;
+                if (d.adminName) appState.adminName = d.adminName;
+                if (d.adminPassword || d.adminPass) appState.adminPass = d.adminPassword || d.adminPass;
+                if (d.gasWebAppUrl) appState.gasWebAppUrl = d.gasWebAppUrl;
+                if (Array.isArray(d.students) && d.students.length) appState.students = d.students;
+                if (Array.isArray(d.submissions) && d.submissions.length) appState.submissions = d.submissions;
+                if (Array.isArray(d.organ3d) && d.organ3d.length) {
+                  appState.organ3d = mergeOrgan3dListsPreservingUrls(appState.organ3d, d.organ3d);
+                }
+
+                // Cek sub-koleksi di dalam artifacts/{artId}/public/data/...
+                const publicDataCol = firebaseDbInstance.collection('artifacts').doc(artId).collection('public').doc('data');
+                for (const subName of ['students', 'submissions', 'laporan_siswa', 'settings', 'app_settings', 'organ3d', 'state']) {
+                  try {
+                    const subSnap = await publicDataCol.collection(subName).get();
+                    if (!subSnap.empty) {
+                      foundCount += subSnap.size;
+                      const items = [];
+                      subSnap.forEach(sd => items.push({ id: sd.id, ...sd.data() }));
+                      if (subName === 'students' && items.length) {
+                        appState.students = items.map((s, idx) => ({
+                          id: s.id || `stu-${idx + 1}`,
+                          name: s.name || s.nama || s.id,
+                          pass: s.pass || s.password || `siswa${idx + 1}`,
+                          group: s.group || s.kelompok || 'Kelompok 1',
+                          locked: !!s.locked,
+                          scores: s.scores || { pretest: null, kuis: null, posttest: null, game: 0 }
+                        }));
+                      } else if ((subName === 'submissions' || subName === 'laporan_siswa') && items.length) {
+                        appState.submissions = items;
+                      } else if ((subName === 'settings' || subName === 'app_settings' || subName === 'state') && items.length) {
+                        items.forEach(cfg => {
+                          if (cfg.adminName) appState.adminName = cfg.adminName;
+                          if (cfg.adminPassword || cfg.adminPass) appState.adminPass = cfg.adminPassword || cfg.adminPass;
+                          if (cfg.gasWebAppUrl) appState.gasWebAppUrl = cfg.gasWebAppUrl;
+                          if (cfg.brandAssets) appState.brandAssets = { ...appState.brandAssets, ...cfg.brandAssets };
+                          if (cfg.customMusicDataUrl) {
+                            appState.customMusicDataUrl = cfg.customMusicDataUrl;
+                            appState.customMusicName = cfg.customMusicName || 'Musik Cloud';
+                          }
+                          if (Array.isArray(cfg.students) && cfg.students.length) appState.students = cfg.students;
+                          if (Array.isArray(cfg.submissions) && cfg.submissions.length) appState.submissions = cfg.submissions;
+                          if (Array.isArray(cfg.organ3d) && cfg.organ3d.length) {
+                            appState.organ3d = mergeOrgan3dListsPreservingUrls(appState.organ3d, cfg.organ3d);
+                          }
+                        });
+                      } else if (subName === 'organ3d' && items.length) {
+                        appState.organ3d = mergeOrgan3dListsPreservingUrls(appState.organ3d, items);
+                      }
+                    }
+                  } catch (e) {}
+                }
+              }
+              populateLoginStudentDropdown();
+              applyStoredBrandAssets();
+            }
+          } catch (e) {}
+
+          // 5. Tarik data kelas & media dari digestiva_icrt_classes/sdn_sukosari_01
           const snap = await firebaseDbInstance.collection('digestiva_icrt_classes').doc('sdn_sukosari_01').get();
           if (snap.exists) {
             const remote = snap.data() || {};
+            foundCount++;
+            if (remote.adminName) appState.adminName = remote.adminName;
+            if (remote.adminPass) appState.adminPass = remote.adminPass;
             if (remote.brandAssets) {
               appState.brandAssets = { ...appState.brandAssets, ...remote.brandAssets };
               applyStoredBrandAssets();
@@ -5220,7 +5399,7 @@
               appState.students = remote.students;
               populateLoginStudentDropdown();
             }
-            if (Array.isArray(remote.submissions)) {
+            if (Array.isArray(remote.submissions) && remote.submissions.length) {
               appState.submissions = remote.submissions;
             }
             if (remote.uploadedLkpdDocs) {
@@ -5231,14 +5410,25 @@
               appState.uploadedReadingDocs = { ...appState.uploadedReadingDocs, ...remote.uploadedReadingDocs };
               renderUploadedReadingDocs();
             }
-            saveStateToLocal();
           }
+          saveStateToLocal();
+          if (activeTabId === 'tab-admin-students') renderAdminStudentsTable();
+          if (activeTabId === 'tab-admin-inbox') renderAdminSubmissionsList();
         } catch (e) {}
       }
+      // 6. Tarik seluruh file/media cadangan dari Google Apps Script & Google Drive
       if ((appState.gasWebAppUrl || '').trim()) {
-        await pullFromGoogleAppsScript(true);
+        const gasOk = await pullFromGoogleAppsScript(true);
+        if (gasOk) foundCount++;
       }
-      if (notify) showToast('Data & Media terbaru dari Firebase & Google Apps Script berhasil dimuat!', 'success');
+      if (notify) {
+        showToast(
+          foundCount > 0
+            ? `Sinkronisasi selesai (${appState.students.length} siswa, ${appState.submissions.length} kiriman dimuat).`
+            : 'Cloud belum berisi data cadangan. Klik "Unggah Data ke Firestore" atau pulihkan file .JSON Anda.',
+          foundCount > 0 ? 'success' : 'info'
+        );
+      }
     }
 
     function setStudentPreviewViewport(mode) {
