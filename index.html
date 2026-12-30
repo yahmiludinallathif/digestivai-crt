@@ -607,7 +607,7 @@
                   </div>
                   <div class="p-4 rounded-2xl bg-rose-50/70 border border-rose-200 space-y-1">
                     <div class="font-extrabold text-rose-950">🎯 Menu 6: Evaluasi HOTS (Pretest, Kuis, Posttest)</div>
-                    <p class="text-slate-700 leading-relaxed">Kerjakan paket soal sesuai instruksi guru, lalu tekan <strong>Selesai &amp; Hitung Nilai</strong>. <span class="text-rose-700 font-bold">Penting: Jangan berpindah tab browser saat mengerjakan Evaluasi HOTS karena akun akan terkunci otomatis!</span></p>
+                    <p class="text-slate-700 leading-relaxed">Kerjakan paket soal sesuai instruksi guru, lalu tekan <strong>Selesai &amp; Hitung Nilai</strong>. <span class="text-rose-700 font-bold">Penting: Jangan berpindah tab saat Evaluasi HOTS. Pada pelanggaran ketiga, akun terkunci.</span></p>
                   </div>
                   <div class="md:col-span-2 p-4 rounded-2xl bg-teal-50/80 border border-teal-200 space-y-1">
                     <div class="font-extrabold text-teal-950">📤 Menu 7: Kirim Jawaban ke Admin / Guru</div>
@@ -1624,6 +1624,7 @@
                     <th class="p-2.5">Kuis</th>
                     <th class="p-2.5">Posttest</th>
                     <th class="p-2.5">Game</th>
+                    <th class="p-2.5">Ulangi Kerjakan</th>
                     <th class="p-2.5">Aksi</th>
                   </tr>
                 </thead>
@@ -2551,7 +2552,7 @@
         if (!remote || typeof remote !== 'object') return false;
         let updated = false;
         if (remote.brandAssets && (remote.brandAssets.logo || remote.brandAssets.banner || remote.brandAssets.theme)) {
-          appState.brandAssets = { ...appState.brandAssets, ...remote.brandAssets };
+          appState.brandAssets = mergeBrandAssets(remote.brandAssets);
           applyStoredBrandAssets();
           updated = true;
         }
@@ -2794,6 +2795,7 @@
 
     function saveStateToLocal() {
       updateGlobalSaveIndicator('⏳ Menyimpan...', true);
+      appState.savedAt = Date.now();
       const musicBackup = appState.customMusicDataUrl || '';
       const organBackup = JSON.parse(JSON.stringify(appState.organ3d || []));
       saveOrgan3dToIndexedDB(organBackup);
@@ -3908,7 +3910,10 @@
           await firebaseDbInstance.collection('digestiva_icrt_classes').doc('sdn_sukosari_01').set(payload, { merge: true });
           const timeStr = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
           updateGlobalSaveIndicator(`☁️ Tersimpan Cloud (${timeStr})`, false);
-        } catch (e) {}
+        } catch (e) {
+          updateGlobalSaveIndicator('⚠️ Gagal simpan ke Cloud', false);
+          showToast('Gagal menyimpan ke Cloud. Cek internet atau kecilkan gambar/dokumen.', 'error');
+        }
       }
       if ((appState.gasWebAppUrl || DEFAULT_GAS_WEB_APP_URL).trim()) {
         await syncSheetsAndDrive();
@@ -4090,8 +4095,17 @@
       showToast(`URL ${kind} berhasil diterapkan!`, 'success');
     }
 
+    function mergeBrandAssets(remote) {
+      const local = appState.brandAssets || {};
+      if ((remote.resetAt || 0) > (local.resetAt || 0)) return { ...remote };
+      if ((remote.resetAt || 0) < (local.resetAt || 0)) return local;
+      const out = { ...local };
+      Object.entries(remote).forEach(([k, v]) => { if (v) out[k] = v; });
+      return out;
+    }
+
     function resetThemeAndMedia() {
-      appState.brandAssets = { logo: '', banner: '', theme: '' };
+      appState.brandAssets = { logo: '', banner: '', theme: '', resetAt: Date.now() };
       appState.themeColors = { c1: '#9333ea', c2: '#6366f1', preset: 'default' };
       document.documentElement.style.setProperty('--bg-app', '#f7f4ff');
       applyStoredBrandAssets();
@@ -4625,6 +4639,16 @@
         return;
       }
       if (lockBanner) lockBanner.classList.add('hidden');
+      const me = currentSession.role === 'student' && appState.students.find(s => s.id === currentSession.studentId);
+      if (me && me.scores?.[activeEvalPackage] != null) {
+        if (lockBanner) {
+          lockBanner.textContent = `✅ ${activeEvalPackage.toUpperCase()} sudah dikerjakan (nilai ${me.scores[activeEvalPackage]}). Minta Guru jika perlu mengulang.`;
+          lockBanner.classList.remove('hidden');
+        }
+        box.innerHTML = '';
+        stopEvalCountdownTimer();
+        return;
+      }
       const baseList = HOTS_PACKAGES[activeEvalPackage] || [];
       const extraList = (appState.customQuestions.hots && appState.customQuestions.hots[activeEvalPackage]) || [];
       const allQs = [...baseList, ...extraList];
@@ -4654,6 +4678,8 @@
       allQs.forEach((item, idx) => {
         if (Number(activeEvalAnswers[idx]) === Number(item.ans)) correct++;
       });
+      const me = appState.students.find(s => s.id === currentSession.studentId);
+      if (currentSession.role === 'student' && me && me.scores?.[activeEvalPackage] != null) return;
       const score = Math.round((correct / allQs.length) * 100);
       const banner = document.getElementById('evalResultBanner');
       if (banner) {
@@ -4669,20 +4695,42 @@
       }
       stopEvalCountdownTimer();
       showToast(`Nilai ${activeEvalPackage.toUpperCase()}: ${score} tersimpan!`, 'success');
+      renderEvalQuestions();
     }
 
+    const MAX_VIOLATIONS = 3;
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden && currentSession.role === 'student' && activeTabId === 'tab-evaluasi') {
-        const stu = appState.students.find(s => s.id === currentSession.studentId);
-        if (stu) {
-          stu.locked = true;
-          saveStateToLocal();
-          pushMediaAndStateToCloud(true);
-          logoutToLoginScreen();
-          showToast('Akun dikunci otomatis karena berpindah tab saat Evaluasi HOTS!', 'error');
-        }
+      if (!document.hidden || currentSession.role !== 'student' || activeTabId !== 'tab-evaluasi') return;
+      const stu = appState.students.find(s => s.id === currentSession.studentId);
+      if (!stu || stu.scores?.[activeEvalPackage] != null || appState.evalPackageOpen?.[activeEvalPackage] === false) return;
+      stu.violations = (stu.violations || 0) + 1;
+      logStudentActivity(stu.id, `Pelanggaran keluar tab ${stu.violations}/${MAX_VIOLATIONS}`);
+      if (stu.violations >= MAX_VIOLATIONS) stu.locked = true;
+      saveStateToLocal();
+      pushMediaAndStateToCloud(true);
+      if (stu.locked) {
+        logoutToLoginScreen();
+        showToast('Akun terkunci setelah 3 kali pelanggaran. Hubungi Guru.', 'error');
+      } else {
+        showToast(`Peringatan ${stu.violations}/${MAX_VIOLATIONS}: jangan keluar tab saat evaluasi.`, 'error');
       }
     });
+
+    function resetStudentWork(stuId) {
+      const stu = appState.students.find(s => s.id === stuId);
+      if (!stu) return;
+      const picked = [...document.querySelectorAll(`input[data-redo="${stuId}"]:checked`)].map(c => c.value);
+      if (!picked.length) return showToast('Centang dulu Pretest, Kuis, atau Posttest.', 'error');
+      if (!confirm(`Hapus nilai ${picked.join(', ')} milik ${stu.name} agar bisa dikerjakan ulang?`)) return;
+      picked.forEach(k => { stu.scores[k] = null; });
+      stu.violations = 0;
+      stu.locked = false;
+      renderAdminStudentsTable();
+      populateLoginStudentDropdown();
+      saveStateToLocal();
+      pushMediaAndStateToCloud(true);
+      showToast(`${stu.name} bisa mengerjakan ulang: ${picked.join(', ')}.`, 'success');
+    }
 
     // =========================================================================
     // TAB 6A: FORUM DISKUSI KELAS
@@ -4866,13 +4914,14 @@
             <td class="p-2.5 font-mono">${s.pass}</td>
             <td class="p-2.5">${s.group}</td>
             <td class="p-2.5">${att?.present ? `<span class="text-emerald-700 font-bold">✔ Hadir (${att.time})</span>` : '<span class="text-slate-400">Belum hadir</span>'}</td>
-            <td class="p-2.5">${s.locked ? '<span class="px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-bold">Terkunci</span>' : '<span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">Aktif</span>'}</td>
+            <td class="p-2.5">${s.locked ? '<span class="px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-bold">Terkunci</span>' : '<span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">Aktif</span>'}<div class="mt-1 font-bold text-rose-700">Pelanggaran: ${s.violations || 0}/3</div></td>
             <td class="p-2.5">${s.scores?.pretest ?? '-'}</td>
             <td class="p-2.5">${s.scores?.kuis ?? '-'}</td>
             <td class="p-2.5">${s.scores?.posttest ?? '-'}</td>
             <td class="p-2.5">${s.scores?.game ?? 0}</td>
+            <td class="p-2.5 whitespace-nowrap">${[['pretest','Pre'],['kuis','Kuis'],['posttest','Post']].map(([k,l]) => `<label class="mr-2 font-bold"><input type="checkbox" data-redo="${s.id}" value="${k}" /> ${l}</label>`).join('')}<button type="button" onclick="resetStudentWork('${s.id}')" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-extrabold">🔁 Ulangi</button></td>
             <td class="p-2.5 flex gap-1">
-              ${s.locked ? `<button type="button" onclick="unlockStudentAccount('${s.id}')" class="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-extrabold">🔓 Buka</button>` : ''}
+              ${s.locked || s.violations ? `<button type="button" onclick="unlockStudentAccount('${s.id}')" class="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-extrabold">🔓 Buka Blokir</button>` : ''}
               <button type="button" onclick="deleteStudentAdmin('${s.id}')" class="px-2.5 py-1 rounded-lg bg-rose-100 text-rose-800 font-extrabold">🗑️</button>
             </td>
           </tr>`;
@@ -4902,6 +4951,7 @@
       const stu = appState.students.find(s => s.id === stuId);
       if (!stu) return;
       stu.locked = false;
+      stu.violations = 0;
       renderAdminStudentsTable();
       populateLoginStudentDropdown();
       saveStateToLocal();
@@ -5214,7 +5264,7 @@
               if (gasInp && !gasInp.value) gasInp.value = remote.gasWebAppUrl;
             }
             if (remote.brandAssets && (remote.brandAssets.logo || remote.brandAssets.banner || remote.brandAssets.theme)) {
-              appState.brandAssets = { ...appState.brandAssets, ...remote.brandAssets };
+              appState.brandAssets = mergeBrandAssets(remote.brandAssets);
               applyStoredBrandAssets();
             }
             if (remote.themeColors) {
@@ -5247,7 +5297,7 @@
           if (snap.exists) {
             const remote = snap.data() || {};
             if (remote.brandAssets) {
-              appState.brandAssets = { ...appState.brandAssets, ...remote.brandAssets };
+              appState.brandAssets = mergeBrandAssets(remote.brandAssets);
               applyStoredBrandAssets();
             }
             if (remote.themeColors) {
@@ -5338,7 +5388,7 @@
         const saved = localStorage.getItem(STORAGE_KEY);
         if (saved) {
           const parsed = JSON.parse(saved);
-          appState = { ...appState, ...parsed };
+          if ((parsed.savedAt || 0) >= (appState.savedAt || 0)) appState = { ...appState, ...parsed };
           if (appState.academicYear === '2025/2026') appState.academicYear = '2026/2027';
           if (!appState.gasWebAppUrl || appState.gasWebAppUrl.includes('AKfycbxTDyn9MhsdVWppzmWs')) appState.gasWebAppUrl = 'https://script.google.com/macros/s/AKfycbxxiM6RW9rC4Sd7JjQml6rnR1jW6k_8_WX5aowhfzAUoxOz5MPIYnfT_pPpqQWAHS_V/exec';
         }
@@ -5429,7 +5479,10 @@
   // Banner bawaan (kecuali guru mengunggah banner baru setelah ini)
   const oBrand = applyStoredBrandAssets;
   applyStoredBrandAssets = function () {
+    const own = assets().theme;
+    if (!own) assets().theme = BANNER;
     oBrand();
+    if (!own) assets().theme = '';
     if (assets().bannerSetAt && assets().banner) return;
     const img = document.getElementById('heroBannerCustomImg');
     const wrap = document.getElementById('heroBannerImgWrapper');
@@ -5479,6 +5532,12 @@
     if (document.getElementById('customMusicUrlInput')?.value.trim()) assets().musicSetAt = Date.now();
     return oMusicUrl();
   };
+
+  bgMusicPlaying = true;
+  const resume = () => { if (!document.hidden) ensurePersistentMusicPlays(); };
+  document.addEventListener('visibilitychange', resume);
+  window.addEventListener('pageshow', resume);
+  window.addEventListener('focus', resume);
 
   // Cadangan Sheets/Drive hanya lewat klik tombol Sinkron
   const oSync = syncSheetsAndDrive;
