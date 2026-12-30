@@ -5358,7 +5358,10 @@
         if (activeCfg && activeCfg.apiKey && activeCfg.projectId) {
           const cfgInp = document.getElementById('firebaseConfigJsonInput');
           if (cfgInp) cfgInp.value = JSON.stringify(activeCfg);
-          initFirebaseRealtimeSync(activeCfg);
+          const connected = initFirebaseRealtimeSync(activeCfg);
+          if (connected) {
+            forcePullCloudMedia(false).catch(() => {});
+          }
         }
       } catch (e) {}
     });
